@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "codex-insights-local"
-version = "0.2.3"
+version = "0.4.0"
 description = "Local-first analytics for Codex CLI sessions."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -40,17 +40,20 @@ Repository = "https://github.com/Not-Dev-Tech/codex-insights-local"
 
 [project.optional-dependencies]
 test = [
-  "coverage>=7.10"
+  "coverage>=7.10",
+  "zstandard>=0.25",
+  "jsonschema>=4.25"
 ]
+compressed = ["zstandard>=0.25"]
 
 [project.scripts]
 codex-insights = "codex_insights:main"
 
 [tool.setuptools]
-py-modules = ["codex_insights"]
+py-modules = ["codex_insights", "codex_insights_advice", "codex_insights_launch", "codex_rollout_io"]
 
 [tool.coverage.run]
-source = ["codex_insights"]
+source = ["codex_insights", "codex_insights_advice", "codex_insights_launch", "codex_rollout_io"]
 
 [tool.coverage.report]
 fail_under = 80

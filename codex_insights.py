@@ -17,10 +17,12 @@ import csv
 import hashlib
 import html
 import json
+import math
 import os
 import re
 import shutil
 import sys
+import tempfile
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -28,12 +30,23 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from codex_insights_advice import (
+    CONFIG_FILENAME,
+    build_skill_advice,
+    build_tool_advice,
+    discover_skills,
+    skill_name,
+    toml_string,
+)
+from codex_rollout_io import JsonlStatus, discover_rollouts, iter_jsonl
+
 try:
     import tomllib
 except ModuleNotFoundError:  # pragma: no cover - Python < 3.11
     tomllib = None
 
-VERSION = "0.2.3"
+VERSION = "0.4.0"
+CODEX_COMPATIBILITY_TARGET = "0.173.0"
 
 SECRET_KEY_RE = re.compile(
     r"(?i)(token|secret|password|passwd|api[_-]?key|authorization|cookie|credential|bearer)"
@@ -55,15 +68,19 @@ NUMBER_RE = re.compile(r"\b\d+(?:[.,]\d+)?\b")
 EXPLICIT_SKILL_RE = re.compile(r"(?<![\w-])\$([A-Za-z][A-Za-z0-9-]{1,100})(?![A-Za-z0-9_])")
 VALID_SKILL_NAME_RE = re.compile(r"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$")
 SKILL_MD_RE = re.compile(r"(?i)(?:^|[\\/])([^\\/\s]+)[\\/]SKILL\.md(?:$|[\s'\"`])")
+SKILL_FILE_RE = re.compile(r"""(?ix)
+    (?: ["'] (?P<quoted>(?:[a-z]:[\\/]|/)[^"'\r\n]*?[/\\]SKILL\.md) ["']
+       | (?P<bare>(?:[a-z]:[\\/]|/)[^\s"'\x60<>]*?[/\\]SKILL\.md) (?=$|[\s"'\x60,;)]) )
+""")
 MODEL_RE = re.compile(r"(?i)(?:^|[-_/])(gpt|codex|o\d|chatgpt|claude|gemini|llama|qwen|mistral)")
 
 CONTROL_PROMPT_RE = re.compile(
     r"(?is)^\s*(?:continue|continue\.|continuar|continue daí|prossiga|pode continuar|"
-    r"ok|okay|sim|yes|aprovado|approved|go ahead|faça|pode|pode fazer|segue|next|retry|"
+    r"ok|okay|sim|yes|aprovado|approved|go ahead|faça|pode|pode fazer|segue|next|retry|resume|retome|"
     r"tente novamente|[0-9]{1,2})\s*[.!?]*\s*$"
 )
 TIME_ONLY_RE = re.compile(r"(?i)^\s*(?:[01]?\d|2[0-3]):[0-5]\d(?:\s*[ap]\.?m\.?)?\s*$")
-MODEL_VERSION_RE = re.compile(r"(?i)gpt-(\d+)\.(\d+)")
+MODEL_VERSION_RE = re.compile(r"(?i)gpt-(\d+)(?:\.(\d+))?")
 
 INJECTED_STARTS = (
     "<environment_context>",
@@ -171,19 +188,7 @@ def redact_obj(value: Any, key: str = "") -> Any:
 
 
 def safe_jsonl(path: Path) -> Iterator[tuple[int, dict[str, Any]]]:
-    try:
-        with path.open("r", encoding="utf-8", errors="replace") as handle:
-            for line_number, raw in enumerate(handle, 1):
-                if not raw.strip():
-                    continue
-                try:
-                    value = json.loads(raw)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(value, dict):
-                    yield line_number, value
-    except OSError:
-        return
+    yield from iter_jsonl(path)
 
 
 def normalize_prompt(text: str) -> str:
@@ -342,7 +347,9 @@ class Usage:
         def number(*names: str) -> int:
             for name in names:
                 value = raw.get(name)
-                if isinstance(value, (int, float)):
+                if (isinstance(value, int) and not isinstance(value, bool)) or (
+                    isinstance(value, float) and math.isfinite(value)
+                ):
                     return max(0, int(value))
             return 0
         input_tokens = number("input_tokens", "input")
@@ -392,6 +399,7 @@ class SkillUse:
     name: str
     evidence: set[str] = field(default_factory=set)
     count: int = 0
+    paths: Counter[str] = field(default_factory=Counter)
 
 
 @dataclass
@@ -401,6 +409,11 @@ class ToolCall:
     category: str = "other"
     server: str | None = None
     tool: str | None = None
+    raw_server: str | None = None
+    raw_tool: str | None = None
+    plugin_id: str | None = None
+    environment_id: str | None = None
+    namespace: str | None = None
     started_at: datetime | None = None
     ended_at: datetime | None = None
     success: bool | None = None
@@ -414,6 +427,7 @@ class SessionRecord:
     records: int = 0
     parse_errors: int = 0
     session_id: str = "unknown"
+    root_session_id: str | None = None
     cwd: str | None = None
     originator: str | None = None
     cli_version: str | None = None
@@ -421,6 +435,13 @@ class SessionRecord:
     parent_thread_id: str | None = None
     agent_role: str | None = None
     agent_nickname: str | None = None
+    agent_path: str | None = None
+    thread_source: str | None = None
+    history_mode: str = "legacy"
+    history_base: dict[str, Any] | None = None
+    forked_from_id: str | None = None
+    subagent_history_start_ordinal: int | None = None
+    inherited_records_skipped: int = 0
     source_kind: str | None = None
     first_ts: datetime | None = None
     last_ts: datetime | None = None
@@ -441,6 +462,8 @@ class SessionRecord:
     cumulative_usage_first: Usage | None = None
     cumulative_usage_seen: bool = False
     last_usage_events: list[Usage] = field(default_factory=list)
+    response_usage: dict[str, Usage] = field(default_factory=dict)
+    _last_usage_snapshot: tuple[int, ...] | None = field(default=None, repr=False)
     current_last_usage: Usage | None = None
     per_turn_usage: list[Usage] = field(default_factory=list)
     token_events: int = 0
@@ -459,13 +482,15 @@ class SessionRecord:
         if self.last_ts is None or timestamp > self.last_ts:
             self.last_ts = timestamp
 
-    def add_skill(self, name: str, evidence: str) -> None:
-        name = name.strip().lower().replace("_", "-")
+    def add_skill(self, name: str, evidence: str, path: str | None = None) -> None:
+        name = skill_name(name)
         if not name or not VALID_SKILL_NAME_RE.fullmatch(name):
             return
         use = self.skills.setdefault(name, SkillUse(name=name))
         use.evidence.add(evidence)
         use.count += 1
+        if path and Path(path).is_absolute():
+            use.paths[path] += 1
 
     def add_prompt(self, text: str, source: str, timestamp: datetime | None) -> None:
         text = text.strip()
@@ -519,7 +544,10 @@ class SessionRecord:
     def is_subagent(self) -> bool:
         if self.parent_thread_id or self.agent_role or self.agent_nickname:
             return True
-        return bool(self.source_kind and any(token in self.source_kind.lower() for token in ("subagent", "agent", "spawn")))
+        return self.thread_source == "subagent" or bool(
+            self.source_kind and (self.source_kind.lower().startswith(("subagent", "internal"))
+                                  or self.source_kind.lower() in {"agent", "spawn"})
+        )
 
     def dominant(self, counter: Counter[str]) -> str | None:
         return counter.most_common(1)[0][0] if counter else None
@@ -554,6 +582,11 @@ class SessionRecord:
         return observed or len(self.prompts)
 
     def usage(self) -> tuple[Usage, str]:
+        if self.response_usage:
+            total = Usage()
+            for usage in self.response_usage.values():
+                total.add(usage)
+            return total, "sum-token-usage-records"
         # Per-call last_token_usage is the safest local basis. Depending on the
         # Codex build, total_token_usage can include resumed history or work
         # aggregated from related rollouts.
@@ -570,6 +603,9 @@ class SessionRecord:
         if self.cumulative_usage_seen:
             return self.cumulative_usage, "cumulative-snapshot-upper-bound"
         return Usage(), "unavailable"
+
+    def model_usage_events(self) -> int:
+        return len(self.response_usage) if self.response_usage else len(self.last_usage_events)
 
 
 def classify_tool(name: str, server: str | None = None) -> str:
@@ -606,12 +642,24 @@ def success_from(payload: Mapping[str, Any]) -> bool | None:
         value = payload.get(key)
         if isinstance(value, (int, float)):
             return int(value) == 0
-    result = payload.get("result")
-    if isinstance(result, dict):
-        if isinstance(result.get("is_error"), bool):
-            return not result["is_error"]
-        if result.get("error") not in (None, "", False):
-            return False
+    for key in ("is_error", "isError"):
+        if isinstance(payload.get(key), bool):
+            return not payload[key]
+    if "Err" in payload:
+        return False
+    for key in ("result", "output", "Ok"):
+        result = payload.get(key)
+        if isinstance(result, str) and result.lstrip().startswith("{"):
+            try:
+                result = json.loads(result)
+            except (ValueError, RecursionError):
+                continue
+        if isinstance(result, dict):
+            verdict = success_from(result)
+            if verdict is not None:
+                return verdict
+            if key == "Ok":
+                return True
     return None
 
 
@@ -629,26 +677,217 @@ def extract_skill_paths(value: Any) -> list[str]:
     return candidates
 
 
+def record_skill_reads(record: SessionRecord, value: Any) -> None:
+    if isinstance(value, str):
+        if "skill.md" not in value.lower():
+            return
+        candidate = Path(value)
+        if candidate.is_absolute() and candidate.name.casefold() == "skill.md" and "\n" not in value:
+            record.add_skill(candidate.parent.name, "tool-read-skill-path", value)
+            return
+        if value.lstrip().startswith(("{", "[")):
+            try:
+                decoded = json.loads(value)
+            except (ValueError, RecursionError):
+                pass
+            else:
+                record_skill_reads(record, decoded)
+                return
+        paths = {matched.group("quoted") or matched.group("bare") for matched in SKILL_FILE_RE.finditer(value)}
+        for path in sorted(paths):
+            name = re.split(r"[/\\]", path)[-2]
+            record.add_skill(name, "tool-read-skill-path", path)
+        if not paths:
+            for name in set(extract_skill_paths(value)):
+                record.add_skill(name, "tool-read-skill-path")
+    elif isinstance(value, dict):
+        for child in value.values():
+            record_skill_reads(record, child)
+    elif isinstance(value, list):
+        for child in value:
+            record_skill_reads(record, child)
+
+
+def attribute_tool(
+    call: ToolCall, name: str, namespace: str | None,
+    mcp_tool_map: Mapping[str, tuple[str, str]],
+) -> None:
+    call.namespace = namespace or call.namespace
+    match = re.match(r"(?i)^mcp__(.+?)__(.+)$", name)
+    mapped = mcp_tool_map.get(name) or mcp_tool_map.get(canonical_tool_name(name))
+    if mapped:
+        call.raw_server = call.raw_server or mapped[0]
+        call.raw_tool = call.raw_tool or mapped[1]
+    if match:
+        mapped = match.groups()
+    elif namespace and namespace.startswith("mcp__"):
+        mapped = (namespace.removeprefix("mcp__"), name)
+    if mapped:
+        server, tool = mapped
+        call.server = canonical_mcp_server(server)
+        call.tool = canonical_mcp_tool(tool)
+    if call.server:
+        call.name = f"{call.server}::{call.tool}"
+        call.category = "mcp"
+    elif namespace == "functions" and name in {"exec", "wait"}:
+        call.name = f"functions.{name}"
+        call.category = "code-mode"
+    else:
+        call.name = name
+        call.category = classify_tool(name)
+
+
+def capture_executed_tools(
+    record: SessionRecord, payload: Mapping[str, Any], fallback_id: str,
+    mcp_tool_map: Mapping[str, tuple[str, str]],
+) -> None:
+    metadata = payload.get("internal_chat_message_metadata_passthrough")
+    if not isinstance(metadata, dict):
+        return
+    captured = metadata.get("executed_tool_calls")
+    if not isinstance(captured, list):
+        return
+    cell_id = metadata.get("cell_id")
+    output_id = call_id_from(payload, fallback_id)
+    for index, item in enumerate(captured):
+        if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+            continue
+        name = item["name"]
+        # Cell inventories are cumulative across exec/wait outputs. A direct
+        # output's single captured invocation is the already-observed tool call.
+        call_id = f"cell:{cell_id}:{index}" if cell_id else (
+            output_id if len(captured) == 1 else f"executed:{output_id}:{index}"
+        )
+        previously_seen = call_id in record.tool_calls
+        call = record.get_tool(call_id, name, "executed-tool-metadata")
+        attribute_tool(call, name, item.get("namespace"), mcp_tool_map)
+        if not previously_seen:
+            record_skill_reads(record, item.get("arguments"))
+    if metadata.get("tool_calls_complete") is False:
+        warning = "Inventário incompleto de ferramentas executadas em Code Mode; somente chamadas observadas foram contadas."
+        if warning not in record.warnings:
+            record.warnings.append(warning)
+
+
+def record_mcp_call(
+    record: SessionRecord, call_id: str, invocation: Mapping[str, Any],
+    source: str, properties: Mapping[str, Any], timestamp: datetime | None, *, completed: bool,
+) -> None:
+    server = invocation.get("server") or invocation.get("server_name")
+    tool = invocation.get("tool") or invocation.get("tool_name") or invocation.get("name")
+    call = record.get_tool(call_id, "mcp-tool", source)
+    if isinstance(server, str) and server:
+        call.raw_server, call.server = server, canonical_mcp_server(server)
+    if isinstance(tool, str) and tool:
+        call.raw_tool, call.tool = tool, canonical_mcp_tool(tool)
+    plugin = properties.get("pluginId") or properties.get("plugin_id")
+    environment = invocation.get("environmentId") or invocation.get("environment_id")
+    if isinstance(plugin, str) and plugin:
+        call.plugin_id = plugin
+    if isinstance(environment, str) and environment:
+        call.environment_id = environment
+    call.name = f"{call.server}::{call.tool}" if call.server and call.tool else call.tool or call.name
+    call.category = "mcp"
+    if completed:
+        call.ended_at = timestamp or call.ended_at
+        result = success_from(properties)
+        if result is not None:
+            call.success = result
+        elif properties.get("status") in ("completed", "failed"):
+            call.success = properties["status"] == "completed"
+    else:
+        call.started_at = timestamp or call.started_at
+
+
+PAGINATED_TOOLS = {
+    "CommandExecution": ("exec_command", "shell"),
+    "FileChange": ("apply_patch", "file-change"),
+    "WebSearch": ("web_search", "web-search"),
+    "ImageGeneration": ("image_generation", "image"),
+    "ImageView": ("view_image", "image"),
+    "DynamicToolCall": ("dynamic_tool", "other"),
+    "CollabAgentToolCall": ("agent", "agent"),
+}
+
+
+def record_completed_item(
+    record: SessionRecord, payload: Mapping[str, Any], timestamp: datetime | None,
+    fallback_id: str, mcp_tool_map: Mapping[str, tuple[str, str]],
+) -> None:
+    item = payload.get("item")
+    if not isinstance(item, dict) or not isinstance(item.get("type"), str):
+        return
+    kind = item["type"]
+    source = f"item_completed.{kind}"
+    if kind == "UserMessage":
+        texts, skills = content_items(item.get("content"))
+        if texts:
+            record.add_prompt("\n".join(texts), source, timestamp)
+        for name, path in skills:
+            record.add_skill(name, "structured-user-skill", path)
+        return
+    call_id = call_id_from(item, fallback_id)
+    if kind == "McpToolCall":
+        record_mcp_call(record, call_id, item, source, item, timestamp, completed=True)
+    elif kind in PAGINATED_TOOLS or kind == "FunctionCallOutput" and call_id in record.tool_calls:
+        default_name, category = PAGINATED_TOOLS.get(kind, ("unknown", "other"))
+        name = item.get("tool") or item.get("name") or default_name
+        name = name if isinstance(name, str) else default_name
+        call = record.get_tool(call_id, name, source)
+        namespace = item.get("namespace")
+        if kind in {"DynamicToolCall", "FunctionCallOutput"}:
+            if call.name == "unknown" or len(call.sources) == 1:
+                attribute_tool(call, name, namespace if isinstance(namespace, str) else None, mcp_tool_map)
+        elif not call.server:
+            call.category = category
+        started_at = payload.get("started_at_ms")
+        if isinstance(started_at, (int, float)) and 0 < started_at < 253402300800000:
+            call.started_at = parse_ts(started_at / 1000) or call.started_at
+        call.ended_at = timestamp or call.ended_at
+        result = success_from(item)
+        if result is not None:
+            call.success = result
+        elif item.get("status") in ("completed", "failed", "declined"):
+            call.success = item["status"] == "completed"
+        if kind == "CommandExecution":
+            record_skill_reads(record, item.get("command"))
+        elif kind == "DynamicToolCall":
+            record_skill_reads(record, item.get("arguments"))
+
+
 def parse_rollout(path: Path, mcp_tool_map: Mapping[str, tuple[str, str]]) -> SessionRecord:
     record = SessionRecord(path=str(path))
+    status = JsonlStatus()
     try:
         record.file_size = path.stat().st_size
     except OSError:
         pass
 
-    for line_number, obj in safe_jsonl(path):
+    for line_number, obj in iter_jsonl(path, status):
         record.records += 1
         timestamp = parse_ts(obj.get("timestamp") or obj.get("ts"))
-        record.update_ts(timestamp)
         top_type = str(obj.get("type") or "")
-        payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
+        payload_value = obj.get("payload")
+        payload = payload_value if isinstance(payload_value, dict) else {}
         fallback_id = f"{path.name}:{line_number}:{top_type}"
+        ordinal = obj.get("ordinal")
+        if (top_type != "session_meta" and record.subagent_history_start_ordinal is not None
+                and isinstance(ordinal, int) and ordinal < record.subagent_history_start_ordinal):
+            record.inherited_records_skipped += 1
+            continue
+        owner = payload.get("thread_id")
+        if ((top_type == "token_usage_record" or payload.get("type") in ("thread_settings_applied", "item_completed"))
+                and owner and record.session_id != "unknown" and owner != record.session_id):
+            record.inherited_records_skipped += 1
+            continue
+        record.update_ts(timestamp)
 
         if top_type == "session_meta":
             record.session_id = str(
                 payload.get("id") or payload.get("session_id") or payload.get("thread_id")
                 or payload.get("conversation_id") or record.session_id
             )
+            record.root_session_id = str(payload.get("session_id") or record.session_id)
             record.cwd = str(payload.get("cwd")) if payload.get("cwd") else record.cwd
             record.originator = str(payload.get("originator")) if payload.get("originator") else record.originator
             record.cli_version = str(payload.get("cli_version")) if payload.get("cli_version") else record.cli_version
@@ -657,13 +896,27 @@ def parse_rollout(path: Path, mcp_tool_map: Mapping[str, tuple[str, str]]) -> Se
             if direct_model:
                 record.models[direct_model] += 1
             record.parent_thread_id = str(recursive_find_first(payload, {"parent_thread_id", "parentThreadId"}) or record.parent_thread_id or "") or None
-            record.agent_role = str(recursive_find_first(payload, {"agent_role", "agentRole", "role"}) or record.agent_role or "") or None
+            record.agent_role = str(recursive_find_first(payload, {"agent_role", "agentRole", "agent_type"}) or record.agent_role or "") or None
             record.agent_nickname = str(recursive_find_first(payload, {"agent_nickname", "agentNickname", "nickname"}) or record.agent_nickname or "") or None
+            record.agent_path = str(recursive_find_first(payload, {"agent_path"}) or "") or None
+            record.thread_source = scalar_name(payload.get("thread_source"))
+            record.history_mode = str(payload.get("history_mode") or "legacy")
+            record.forked_from_id = str(payload.get("forked_from_id") or "") or None
+            record.history_base = payload.get("history_base") if isinstance(payload.get("history_base"), dict) else None
+            boundary = payload.get("subagent_history_start_ordinal")
+            if isinstance(boundary, int) and not isinstance(boundary, bool) and boundary >= 0:
+                record.subagent_history_start_ordinal = boundary
             source = payload.get("source")
             if isinstance(source, str):
                 record.source_kind = source
             elif isinstance(source, dict):
                 record.source_kind = str(source.get("type") or source.get("kind") or next(iter(source), "")) or record.source_kind
+
+        elif top_type == "token_usage_record":
+            response_id = payload.get("response_id")
+            raw = payload.get("usage")
+            if isinstance(response_id, str) and response_id and isinstance(raw, dict):
+                record.response_usage.setdefault(response_id, Usage.from_mapping(raw))
 
         elif top_type == "turn_context":
             model = model_value(payload.get("model"))
@@ -683,12 +936,15 @@ def parse_rollout(path: Path, mcp_tool_map: Mapping[str, tuple[str, str]]) -> Se
 
         elif top_type == "event_msg":
             event_type = str(payload.get("type") or "")
-            if event_type == "user_message":
+            if event_type == "item_completed":
+                record_completed_item(record, payload, timestamp, fallback_id, mcp_tool_map)
+
+            elif event_type == "user_message":
                 message = payload.get("message") or payload.get("text")
                 if isinstance(message, str):
                     record.add_prompt(message, "event_msg.user_message", timestamp)
-                for name, _path in content_items(payload.get("content"))[1]:
-                    record.add_skill(name, "structured-user-skill")
+                for name, skill_path in content_items(payload.get("content"))[1]:
+                    record.add_skill(name, "structured-user-skill", skill_path)
 
             elif event_type in {"task_started", "turn_started", "turn_start"}:
                 record.turns_started += 1
@@ -704,7 +960,11 @@ def parse_rollout(path: Path, mcp_tool_map: Mapping[str, tuple[str, str]]) -> Se
                 record.close_turn(timestamp, aborted=True)
 
             elif event_type == "thread_settings_applied":
-                settings = payload.get("thread_settings") if isinstance(payload.get("thread_settings"), dict) else payload
+                settings_value = payload.get("thread_settings")
+                settings = settings_value if isinstance(settings_value, dict) else payload
+                provider = settings.get("model_provider_id") or settings.get("model_provider")
+                if isinstance(provider, str) and provider:
+                    record.model_provider = provider
                 model = model_value(settings.get("model"))
                 effort = settings.get("reasoning_effort") or settings.get("model_reasoning_effort")
                 tier = settings.get("service_tier")
@@ -720,7 +980,8 @@ def parse_rollout(path: Path, mcp_tool_map: Mapping[str, tuple[str, str]]) -> Se
 
             elif event_type == "token_count":
                 record.token_events += 1
-                info = payload.get("info") if isinstance(payload.get("info"), dict) else {}
+                info_value = payload.get("info")
+                info = info_value if isinstance(info_value, dict) else {}
                 cumulative_raw = info.get("total_token_usage") or payload.get("total_token_usage")
                 last_raw = info.get("last_token_usage") or payload.get("last_token_usage") or payload.get("usage")
                 cumulative = Usage.from_mapping(cumulative_raw if isinstance(cumulative_raw, dict) else {})
@@ -733,44 +994,30 @@ def parse_rollout(path: Path, mcp_tool_map: Mapping[str, tuple[str, str]]) -> Se
                         record.cumulative_usage = cumulative
                     record.cumulative_usage_seen = True
                 if last.total_tokens:
-                    record.last_usage_events.append(last)
-                    record.current_last_usage = last
+                    snapshot = (*cumulative.as_dict().values(), *last.as_dict().values()) if isinstance(cumulative_raw, dict) else None
+                    if snapshot is None or snapshot != record._last_usage_snapshot:
+                        record.last_usage_events.append(last)
+                        record.current_last_usage = last
+                    record._last_usage_snapshot = snapshot
                 limits = payload.get("rate_limits") or info.get("rate_limit_snapshot") or info.get("rate_limits")
                 if isinstance(limits, dict):
                     record.latest_rate_limits = redact_obj(limits)
 
-            elif event_type in {"mcp_tool_call_begin", "mcp_tool_call_start"}:
-                invocation = payload.get("invocation") if isinstance(payload.get("invocation"), dict) else payload
-                server = invocation.get("server") or invocation.get("server_name")
-                tool = invocation.get("tool") or invocation.get("tool_name") or invocation.get("name")
-                call_id = call_id_from(payload, fallback_id)
-                normalized_server = canonical_mcp_server(str(server)) if server else None
-                normalized_tool = canonical_mcp_tool(str(tool)) if tool else None
-                display = f"{normalized_server}::{normalized_tool}" if normalized_server and normalized_tool else str(normalized_tool or "mcp-tool")
-                call = record.get_tool(call_id, display, event_type)
-                call.server = normalized_server or call.server
-                call.tool = normalized_tool or call.tool
-                call.name = f"{call.server}::{call.tool}" if call.server and call.tool else call.name
-                call.category = "mcp"
-                call.started_at = timestamp or call.started_at
+            elif event_type in {"mcp_tool_call_begin", "mcp_tool_call_start", "mcp_tool_call_end", "mcp_tool_call_complete"}:
+                invocation_value = payload.get("invocation")
+                invocation = invocation_value if isinstance(invocation_value, dict) else payload
+                record_mcp_call(record, call_id_from(payload, fallback_id), invocation, event_type, payload, timestamp,
+                                completed=event_type in {"mcp_tool_call_end", "mcp_tool_call_complete"})
 
-            elif event_type in {"mcp_tool_call_end", "mcp_tool_call_complete"}:
-                invocation = payload.get("invocation") if isinstance(payload.get("invocation"), dict) else payload
-                server = invocation.get("server") or invocation.get("server_name")
-                tool = invocation.get("tool") or invocation.get("tool_name") or invocation.get("name")
-                call_id = call_id_from(payload, fallback_id)
-                normalized_server = canonical_mcp_server(str(server)) if server else None
-                normalized_tool = canonical_mcp_tool(str(tool)) if tool else None
-                display = f"{normalized_server}::{normalized_tool}" if normalized_server and normalized_tool else str(normalized_tool or "mcp-tool")
-                call = record.get_tool(call_id, display, event_type)
-                call.server = normalized_server or call.server
-                call.tool = normalized_tool or call.tool
-                call.name = f"{call.server}::{call.tool}" if call.server and call.tool else call.name
-                call.category = "mcp"
-                call.ended_at = timestamp or call.ended_at
-                result = success_from(payload)
-                if result is not None:
-                    call.success = result
+            elif event_type == "dynamic_tool_call_response":
+                name = payload.get("tool")
+                if isinstance(name, str) and name:
+                    namespace = payload.get("namespace")
+                    call = record.get_tool(call_id_from(payload, fallback_id), name, event_type)
+                    if not call.server:
+                        attribute_tool(call, name, namespace if isinstance(namespace, str) else None, mcp_tool_map)
+                    call.ended_at = timestamp or call.ended_at
+                    call.success = success_from(payload)
 
             elif event_type in {"exec_command_begin", "command_execution_begin"}:
                 call_id = call_id_from(payload, fallback_id)
@@ -824,35 +1071,28 @@ def parse_rollout(path: Path, mcp_tool_map: Mapping[str, tuple[str, str]]) -> Se
             item_type = str(payload.get("type") or "")
             role = str(payload.get("role") or "").lower()
             if item_type == "message" and role == "user":
+                metadata = obj.get("metadata")
+                if isinstance(metadata, dict) and metadata.get("inherited_user_message") is True:
+                    record.excluded_messages["inherited-context"] += 1
+                    continue
                 texts, selected_skills = content_items(payload.get("content"))
                 for text in texts:
                     record.add_prompt(text, "response_item.user_message", timestamp)
-                for name, _path in selected_skills:
-                    record.add_skill(name, "structured-user-skill")
+                for name, skill_path in selected_skills:
+                    record.add_skill(name, "structured-user-skill", skill_path)
 
             elif item_type in {"function_call", "custom_tool_call"}:
                 name = str(payload.get("name") or payload.get("tool_name") or "unknown")
                 call_id = call_id_from(payload, fallback_id)
                 call = record.get_tool(call_id, name, f"response_item.{item_type}")
-                server: str | None = None
-                tool: str | None = None
-                match = re.match(r"(?i)^mcp__([^_]+)__(.+)$", name)
-                if match:
-                    server, tool = match.group(1), match.group(2)
-                elif name in mcp_tool_map or canonical_tool_name(name) in mcp_tool_map:
-                    mapped = mcp_tool_map.get(name) or mcp_tool_map.get(canonical_tool_name(name))
-                    if mapped:
-                        server, tool = mapped
-                if server:
-                    server = canonical_mcp_server(str(server))
-                    tool = canonical_mcp_tool(str(tool or name))
-                    call.server, call.tool, call.category = server, tool, "mcp"
-                    call.name = f"{server}::{tool}"
-                else:
-                    call.category = classify_tool(name)
+                namespace = payload.get("namespace") if isinstance(payload.get("namespace"), str) else None
+                attribute_tool(call, name, namespace, mcp_tool_map)
                 arguments = payload.get("arguments") or payload.get("input")
-                for skill_name in extract_skill_paths(arguments):
-                    record.add_skill(skill_name, "tool-read-skill-path")
+                if namespace is None and item_type == "custom_tool_call" and name == "exec":
+                    # The Code Mode freeform launcher is also exposed in the default namespace.
+                    call.name = "functions.exec"
+                    call.category = "code-mode"
+                record_skill_reads(record, arguments)
 
             elif item_type in {"function_call_output", "custom_tool_call_output"}:
                 call_id = call_id_from(payload, fallback_id)
@@ -866,6 +1106,8 @@ def parse_rollout(path: Path, mcp_tool_map: Mapping[str, tuple[str, str]]) -> Se
                 call = record.get_tool(call_id, "web_search", f"response_item.{item_type}")
                 call.category = "web-search"
 
+            capture_executed_tools(record, payload, fallback_id, mcp_tool_map)
+
         elif top_type == "compacted":
             record.compactions += 1
 
@@ -875,8 +1117,18 @@ def parse_rollout(path: Path, mcp_tool_map: Mapping[str, tuple[str, str]]) -> Se
 
     # If no session id was parsed, the filename still provides a stable file-level identity.
     if record.session_id == "unknown":
-        record.session_id = path.stem
+        record.session_id = path.name.removesuffix(".zst").removesuffix(".jsonl")
         record.warnings.append("session_meta ausente ou ilegível")
+    record.parse_errors = status.parse_errors
+    if status.parse_errors:
+        record.warnings.append(f"{status.parse_errors} registros JSONL inválidos foram ignorados.")
+    if status.read_error:
+        record.warnings.append(f"Falha de leitura: {status.read_error}")
+    if record.response_usage and sum(item.total_tokens for item in record.last_usage_events) > record.usage()[0].total_tokens:
+        record.warnings.append(
+            "Possível telemetria mista ou incompleta: snapshots legados excedem os registros canônicos. "
+            "O total usa somente respostas canônicas observadas e pode ser parcial; as fontes não são somadas."
+        )
     return record
 
 
@@ -957,37 +1209,6 @@ def discover_agents_docs(codex_home: Path, cwds: Iterable[str | None]) -> list[d
     return result
 
 
-def discover_skills(codex_home: Path, cwds: Iterable[str | None], current: Path) -> dict[str, list[str]]:
-    roots: set[Path] = {
-        codex_home / "skills",
-        Path.home() / ".agents" / "skills",
-        current / ".agents" / "skills",
-        current / ".codex" / "skills",
-    }
-    for cwd in cwds:
-        if not cwd:
-            continue
-        path = Path(cwd).expanduser()
-        if path.exists():
-            roots.add(path / ".agents" / "skills")
-            roots.add(path / ".codex" / "skills")
-    result: defaultdict[str, list[str]] = defaultdict(list)
-    for root in roots:
-        if not root.exists():
-            continue
-        for skill_file in root.rglob("SKILL.md"):
-            name = skill_file.parent.name
-            try:
-                head = skill_file.read_text(encoding="utf-8", errors="replace")[:3000]
-                front_name = re.search(r"(?m)^name:\s*['\"]?([^'\"\n]+)", head)
-                if front_name:
-                    name = front_name.group(1).strip()
-            except OSError:
-                pass
-            result[name].append(str(skill_file))
-    return dict(sorted(result.items()))
-
-
 def collect_mcp_servers(configs: Sequence[tuple[str, dict[str, Any]]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for source, config in configs:
@@ -997,9 +1218,11 @@ def collect_mcp_servers(configs: Sequence[tuple[str, dict[str, Any]]]) -> dict[s
         for name, spec in servers.items():
             normalized_name = canonical_mcp_server(str(name))
             entry = result.setdefault(normalized_name, {
-                "sources": [], "enabled_values": [], "enabled_tools": [], "disabled_tools": [],
+                "sources": [], "names": [], "enabled_values": [], "enabled_tools": [], "disabled_tools": [],
             })
             entry["sources"].append(source)
+            if name not in entry["names"]:
+                entry["names"].append(name)
             if isinstance(spec, dict):
                 if "enabled" in spec:
                     entry["enabled_values"].append(bool(spec.get("enabled")))
@@ -1116,7 +1339,7 @@ def load_mcp_inventory(path: Path | None, codex_home: Path) -> tuple[dict[str, l
             tool = canonical_mcp_tool(raw_tool)
             if tool not in normalized_tools:
                 normalized_tools.append(tool)
-            pair = (server, tool)
+            pair = (raw_server, raw_tool)
             for key in {raw_tool, canonical_tool_name(raw_tool), tool, canonical_tool_name(tool)}:
                 reverse[key].add(pair)
     unique: dict[str, tuple[str, str]] = {}
@@ -1219,6 +1442,8 @@ def assign_profiles(sessions: list[SessionRecord], inventory: Mapping[str, Any],
 
 def model_rank(name: str) -> int:
     lowered = name.lower()
+    if "astra" in lowered:
+        return 5
     if any(token in lowered for token in ("luna", "mini", "nano", "spark", "small")):
         return 1
     if "terra" in lowered:
@@ -1232,11 +1457,11 @@ def model_generation(name: str) -> tuple[int, int] | None:
     match = MODEL_VERSION_RE.search(name)
     if not match:
         return None
-    return int(match.group(1)), int(match.group(2))
+    return int(match.group(1)), int(match.group(2) or 0)
 
 
 def all_model_candidates(sessions: list[SessionRecord], inventory: Mapping[str, Any]) -> list[str]:
-    values: set[str] = {session.dominant_model() for session in sessions if session.dominant_model()}
+    values: set[str] = {model for session in sessions if (model := session.dominant_model())}
     global_model = model_value(inventory.get("global", {}).get("model"))
     if global_model:
         values.add(global_model)
@@ -1253,9 +1478,19 @@ def select_profile_models(sessions: list[SessionRecord], inventory: Mapping[str,
     if not candidates:
         return {"daily": None, "volume": None, "deep": None, "subagent": None, "generation": None, "historical_ignored": []}
 
-    generations = [model_generation(name) for name in candidates if model_generation(name) is not None]
+    generations = [generation for name in candidates if (generation := model_generation(name)) is not None]
     current_generation = max(generations) if generations else None
-    current = [name for name in candidates if current_generation is None or model_generation(name) == current_generation]
+    def current_family(name: str) -> bool:
+        generation = model_generation(name)
+        if current_generation is None or generation == current_generation:
+            return True
+        # Unversioned family members (e.g. gpt-6-luna) remain candidates when
+        # a sibling has an explicit minor release (e.g. gpt-6.1-sol).
+        match = MODEL_VERSION_RE.search(name)
+        return bool(generation and match and match.group(2) is None
+                    and generation[0] == current_generation[0])
+
+    current = [name for name in candidates if current_family(name)]
     historical = [name for name in candidates if name not in current]
 
     root_counts = Counter(
@@ -1270,7 +1505,7 @@ def select_profile_models(sessions: list[SessionRecord], inventory: Mapping[str,
                 return match
         return None
 
-    high_model = first_matching(("sol", "pro", "max"), current)
+    high_model = first_matching(("astra", "sol", "pro", "max"), current)
     if not high_model:
         high_model = max(current, key=lambda name: (model_rank(name), root_counts[name], name))
 
@@ -1292,10 +1527,6 @@ def select_profile_models(sessions: list[SessionRecord], inventory: Mapping[str,
     }
 
 
-def toml_string(value: str) -> str:
-    return json.dumps(value, ensure_ascii=False)
-
-
 def write_profile_files(
     out_dir: Path,
     sessions: list[SessionRecord],
@@ -1308,12 +1539,18 @@ def write_profile_files(
     high_model = str(selection["deep"])
     daily_model = str(selection["daily"])
     subagent_model = str(selection["subagent"])
-    configured_mcp = sorted(inventory.get("mcp_servers", {}).keys())
+    global_servers = inventory.get("global", {}).get("mcp_servers")
+    configured_mcp = {
+        name: spec for name, spec in global_servers.items()
+        if isinstance(spec, dict) and spec.get("enabled") is not False
+    } if isinstance(global_servers, dict) else {}
 
     def mcp_blocks(enabled: set[str]) -> list[str]:
         lines: list[str] = []
-        for server in configured_mcp:
-            lines.extend(["", f"[mcp_servers.{server}]", f"enabled = {'true' if server in enabled else 'false'}"])
+        for name, spec in sorted(configured_mcp.items()):
+            active = canonical_mcp_server(name) in enabled
+            if spec.get("required") is not True or active:
+                lines.extend(["", f"[mcp_servers.{toml_string(name)}]", f"enabled = {'true' if active else 'false'}"])
         return lines
 
     profiles: dict[str, dict[str, Any]] = {}
@@ -1327,6 +1564,7 @@ def write_profile_files(
         "",
         "[features]",
         "multi_agent = false",
+        "multi_agent_v2 = false",
         "fast_mode = false",
         "",
         "[agents]",
@@ -1347,6 +1585,7 @@ def write_profile_files(
         "",
         "[features]",
         "multi_agent = false",
+        "multi_agent_v2 = false",
         "fast_mode = false",
         "",
         "[agents]",
@@ -1367,6 +1606,7 @@ def write_profile_files(
         "",
         "[features]",
         "multi_agent = false",
+        "multi_agent_v2 = false",
         "fast_mode = false",
         "",
         "[agents]",
@@ -1387,6 +1627,7 @@ def write_profile_files(
         "",
         "[features]",
         "multi_agent = true",
+        "multi_agent_v2 = false",
         "fast_mode = false",
         "",
         "[agents]",
@@ -1408,7 +1649,7 @@ def write_profile_files(
         "deploy.config.toml": ({"vercel"}, "Leitura e operações explícitas relacionadas à Vercel."),
         "remote-git.config.toml": ({"github"}, "Issues, pull requests e operações remotas no GitHub."),
     }
-    configured_set = set(configured_mcp)
+    configured_set = {canonical_mcp_server(name) for name in configured_mcp}
     for filename, (servers, purpose) in specialized.items():
         enabled = servers & configured_set
         if not enabled:
@@ -1423,6 +1664,7 @@ def write_profile_files(
             "",
             "[features]",
             "multi_agent = false",
+            "multi_agent_v2 = false",
             "fast_mode = false",
             "",
             "[agents]",
@@ -1454,7 +1696,6 @@ def build_recommendations(
     sessions: list[SessionRecord],
     inventory: Mapping[str, Any],
     agents_docs: list[dict[str, Any]],
-    installed_skills: Mapping[str, list[str]],
     template_counts: Counter[str],
     mcp_verbose_servers: Mapping[str, list[str]],
 ) -> list[dict[str, str]]:
@@ -1595,15 +1836,6 @@ def build_recommendations(
             "action": "Interprete os tokens como amostra local, não como fatura ou consumo integral da assinatura.",
         })
 
-    unused_skills = [name for name in installed_skills if not any(name in session.skills for session in sessions)]
-    if unused_skills:
-        recommendations.append({
-            "priority": "low",
-            "type": "skill-inventory",
-            "evidence": f"{len(unused_skills)} skills instaladas sem evidência estruturada de uso no período.",
-            "action": "Não remova automaticamente; revise por projeto, porque algumas ativações antigas podem não gerar evento dedicado.",
-        })
-
     if not recommendations:
         recommendations.append({
             "priority": "low", "type": "no-strong-signal",
@@ -1625,6 +1857,7 @@ def serialize_session(session: SessionRecord, full_prompts: bool) -> dict[str, A
         "file_size": session.file_size,
         "records": session.records,
         "session_id": session.session_id,
+        "root_session_id": session.root_session_id,
         "cwd": session.cwd,
         "originator": session.originator,
         "cli_version": session.cli_version,
@@ -1632,6 +1865,13 @@ def serialize_session(session: SessionRecord, full_prompts: bool) -> dict[str, A
         "parent_thread_id": session.parent_thread_id,
         "agent_role": session.agent_role,
         "agent_nickname": session.agent_nickname,
+        "agent_path": session.agent_path,
+        "thread_source": session.thread_source,
+        "history_mode": session.history_mode,
+        "history_base": session.history_base,
+        "forked_from_id": session.forked_from_id,
+        "subagent_history_start_ordinal": session.subagent_history_start_ordinal,
+        "inherited_records_skipped": session.inherited_records_skipped,
         "source_kind": session.source_kind,
         "is_subagent": session.is_subagent(),
         "first_timestamp": session.first_ts.isoformat() if session.first_ts else None,
@@ -1656,13 +1896,17 @@ def serialize_session(session: SessionRecord, full_prompts: bool) -> dict[str, A
         "usage": usage.as_dict(),
         "usage_source": usage_source,
         "token_events": session.token_events,
+        "model_usage_events": session.model_usage_events(),
+        "parse_errors": session.parse_errors,
         "latest_rate_limits": session.latest_rate_limits,
         "tools": dict(tools),
         "tool_categories": dict(categories),
         "tool_details": [
             {
                 "call_id": call.call_id, "name": call.name, "category": call.category,
-                "server": call.server, "tool": call.tool, "success": call.success,
+                "server": call.server, "tool": call.tool, "namespace": call.namespace, "success": call.success,
+                "raw_server": call.raw_server, "raw_tool": call.raw_tool,
+                "plugin_id": call.plugin_id, "environment_id": call.environment_id,
                 "sources": sorted(call.sources),
                 "started_at": call.started_at.isoformat() if call.started_at else None,
                 "ended_at": call.ended_at.isoformat() if call.ended_at else None,
@@ -1710,11 +1954,52 @@ def md_table(headers: list[str], rows: Iterable[Iterable[Any]]) -> str:
     return "\n".join(output)
 
 
+def advice_summary(advice: Mapping[str, Any]) -> str:
+    def describe(label: str, sample: Mapping[str, Any]) -> str:
+        if not sample["total_calls"]:
+            return f"{label}: sem chamadas elegíveis na janela."
+        successful = sample["top_20_success_share"]
+        success_note = f" O top 20% cobre {successful:.1%} dos sucessos confirmados." if successful is not None else ""
+        return (
+            f"{label}: as {sample['top_20_count']} ferramentas do top 20% "
+            f"(de {sample['distinct_tools']}, arredondado para cima) cobrem "
+            f"{sample['top_20_share']:.1%} de {sample['total_calls']} chamadas. "
+            f"O menor grupo que atinge 80% tem {sample['minimum_for_80']} ferramentas. "
+            f"O grupo selecionado tem {sample['selected_count']} ferramentas "
+            f"e cobre {sample['selected_share']:.1%}.{success_note}"
+        )
+
+    return "\n".join((
+        describe("Todas as ferramentas observadas", advice["observed"]),
+        describe("MCPs globais elegíveis ao TOML", advice["configurable"]),
+        "Frequência mede uso. O resultado das tarefas não é medido pelos rollouts.",
+        "A seleção do TOML exclui falhas explícitas e inclui chamadas de resultado desconhecido.",
+        f"Mescle as chaves de {CONFIG_FILENAME} nas tabelas existentes. Preserve comandos, URLs, credenciais e políticas.",
+    ))
+
+
+SKILL_DECISIONS = {
+    "keep": "Manter", "remove_candidate": "Candidata à remoção", "review": "Revisar",
+}
+
+
 def write_outputs(report: dict[str, Any], out_dir: Path, top: int) -> None:
     (out_dir / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     summary = report["summary"]
     breakdowns = report["breakdowns"]
     coverage = report["coverage"]
+    tool_advice = report["tool_pareto"]
+    skill_advice = report["skill_recommendations"]
+    tool_summary = advice_summary(tool_advice)
+    suggested_config = out_dir / CONFIG_FILENAME
+    # Replace a prior report file without following a symlink.
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=out_dir, delete=False) as temporary:
+        temporary.write(tool_advice["config_toml"])
+    temp_path = Path(temporary.name)
+    try:
+        temp_path.replace(suggested_config)
+    finally:
+        temp_path.unlink(missing_ok=True)
 
     markdown: list[str] = [
         "# Codex Insights — relatório local corrigido",
@@ -1742,7 +2027,7 @@ def write_outputs(report: dict[str, Any], out_dir: Path, top: int) -> None:
             ("Soma das durações de rollout", f"{summary['duration_root_ms']/60000:.1f} min", f"{summary['duration_subagents_ms']/60000:.1f} min", f"{summary['duration_all_ms']/60000:.1f} min"),
         ]),
         "",
-        "*Tokens processados observados somam `last_token_usage` por chamada registrada; são volume de processamento, não saldo consumido. Reasoning output é subconjunto informativo do output e não é somado novamente.*",
+        "*Tokens processados observados preferem `token_usage_record.usage` por resposta única; logs antigos usam snapshots deduplicados de `last_token_usage`. Reasoning output é subconjunto informativo do output e não é somado novamente.*",
         "",
         "**A soma bruta dos rollouts pode sobrepor trabalho quando a sessão principal agrega subagentes; não use essa coluna para estimar cobrança ou limite.**",
         "",
@@ -1751,6 +2036,7 @@ def write_outputs(report: dict[str, Any], out_dir: Path, top: int) -> None:
     ]
 
     for title, key in (
+        ("Versões do Codex CLI", "cli_versions"), ("Formato do histórico", "history_modes"),
         ("Modelos — todos os rollouts", "models"), ("Modelos — sessões principais", "models_root"),
         ("Modelos — subagentes", "models_subagents"), ("Providers", "providers"),
         ("Efforts — todos os rollouts", "efforts"), ("Efforts — sessões principais", "efforts_root"),
@@ -1789,7 +2075,27 @@ def write_outputs(report: dict[str, Any], out_dir: Path, top: int) -> None:
         ))
     markdown.append(md_table(["Data", "Projeto", "Modelo", "Effort", "Profile", "Finalidade", "Objetivo"], objective_rows[:max(top, 100)]))
 
-    markdown.extend(["", "## Recomendações", ""])
+    markdown.extend(["", "## Ferramentas 20/80", "", tool_summary.replace("\n", "\n\n"), ""])
+    markdown.append(md_table(
+        ["Ferramenta", "Chamadas", "Sucessos", "Falhas", "Sem resultado", "Top 20%"],
+        [(html.escape(row["name"]), row["calls"], row["successful"], row["failed"], row["unknown"],
+          "Sim" if row["top_20"] else "") for row in tool_advice["observed"]["tools"][:top]],
+    ))
+    markdown.extend([
+        "", "## Skills para manter, remover ou revisar", "",
+        (
+            "Para desativar uma instalação, adicione um bloco `[[skills.config]]` ao config.toml global "
+            "com `path` apontando para o SKILL.md exato e `enabled = false`. Reinicie o Codex após editar. "
+            "O JSON contém o bloco pronto para cada instalação elegível. As decisões consideram apenas o histórico analisado."
+        ),
+        "",
+        md_table(
+            ["Decisão", "Skill", "Origem", "SKILL.md", "Evidência e ação"],
+            [(SKILL_DECISIONS[item["decision"]], html.escape(item["name"]), item["scope"], html.escape(item["path"]),
+              html.escape(f"{item['reason']} {item['action']}")) for item in skill_advice],
+        ),
+        "", "## Recomendações", "",
+    ])
     for index, recommendation in enumerate(report["recommendations"], 1):
         markdown.extend([
             f"### {index}. {recommendation['type']} — prioridade {recommendation['priority']}", "",
@@ -1811,6 +2117,13 @@ def write_outputs(report: dict[str, Any], out_dir: Path, top: int) -> None:
         markdown.extend(["", f"### `{filename}`", "", spec["purpose"], "", "```toml", spec["content"].rstrip(), "```"])
 
     markdown.extend(["", "## Cobertura e limitações", ""])
+    markdown.append(f"Compatibilidade alvo: Codex CLI `{coverage.get('compatibility_target', 'não informada')}`.")
+    markdown.append(f"Registros inválidos: {coverage.get('parse_errors', 0)}; registros herdados excluídos: {coverage.get('inherited_records_skipped', 0)}.")
+    for skipped in coverage.get("rollout_files_skipped", []):
+        markdown.append(f"- Arquivo não analisado: `{skipped['path']}` — {'; '.join(skipped['warnings'])}")
+    for session in report["sessions"]:
+        for warning in session.get("warnings", []):
+            markdown.append(f"- Sessão `{session['session_id']}`: {warning}")
     for limitation in coverage["limitations"]:
         markdown.append(f"- {limitation}")
     if report.get("deduplicated_files"):
@@ -1824,6 +2137,7 @@ def write_outputs(report: dict[str, Any], out_dir: Path, top: int) -> None:
             "model", "provider", "effort", "tier", "profile", "profile_confidence", "intent_heuristic",
             "objective_heuristic", "usage_source", "total_tokens", "turns", "duration_ms", "tool_calls",
             "mcp_calls", "agent_calls", "tool_failures", "excluded_context_messages",
+            "root_session_id", "cli_version", "history_mode", "model_usage_events", "parse_errors", "inherited_records_skipped",
         ])
         for session in report["sessions"]:
             categories = session["tool_categories"]
@@ -1834,6 +2148,7 @@ def write_outputs(report: dict[str, Any], out_dir: Path, top: int) -> None:
                 session["intent_heuristic"], session["objective_heuristic"], session["usage_source"], session["usage"]["total_tokens"],
                 session["turns"], session["duration_ms"], sum(session["tools"].values()), categories.get("mcp", 0),
                 categories.get("agent", 0), session["tool_failures"], sum(session["excluded_messages"].values()),
+                session["root_session_id"], session["cli_version"], session["history_mode"], session["model_usage_events"], session["parse_errors"], session["inherited_records_skipped"],
             ])
 
     with (out_dir / "prompts.csv").open("w", newline="", encoding="utf-8") as handle:
@@ -1864,7 +2179,24 @@ def write_outputs(report: dict[str, Any], out_dir: Path, top: int) -> None:
         f"<p><strong>Ação:</strong> {html.escape(item['action'])}</p></article>"
         for index, item in enumerate(report["recommendations"], 1)
     )
+    tools_html = "".join(f"<p>{html.escape(line)}</p>" for line in tool_summary.splitlines())
+    skills_html = "".join(
+        f"<li><strong>{SKILL_DECISIONS[item['decision']]} · {html.escape(item['name'])}</strong> "
+        f"({html.escape(item['scope'])})<br><code>{html.escape(item['path'])}</code>"
+        f"<br>{html.escape(item['reason'])} {html.escape(item['action'])}</li>"
+        for item in skill_advice
+    )
     sections = []
+    coverage_notes = [
+        f"Compatibilidade alvo: Codex CLI {coverage.get('compatibility_target', 'não informada')}",
+        f"Registros inválidos: {coverage.get('parse_errors', 0)}; registros herdados excluídos: {coverage.get('inherited_records_skipped', 0)}.",
+        *coverage["limitations"],
+    ]
+    coverage_notes.extend(f"Arquivo não analisado: {item['path']} — {'; '.join(item['warnings'])}"
+                          for item in coverage.get("rollout_files_skipped", []))
+    coverage_notes.extend(f"Sessão {session['session_id']}: {warning}"
+                          for session in report["sessions"] for warning in session.get("warnings", []))
+    coverage_html = "<ul>" + "".join(f"<li>{html.escape(note)}</li>" for note in coverage_notes) + "</ul>"
     for title, key in (("Modelos", "models"), ("Efforts", "efforts"), ("MCPs", "mcp_servers"), ("Skills", "skills"), ("Finalidades", "intents")):
         rows = sorted(breakdowns[key].items(), key=lambda item: (-item[1], item[0]))[:top]
         maximum = max((value for _name, value in rows), default=1)
@@ -1886,13 +2218,17 @@ body{{font:15px/1.5 system-ui,-apple-system,sans-serif;margin:0;background:#f5f5
 <div class='metric'><span>Prompts humanos</span><b>{format_int(summary['human_prompts'])}</b></div>
 </div></section>{''.join(sections)}
 <section><h2>Recomendações</h2>{recommendation_html}</section>
+<section><h2>Ferramentas 20/80</h2>{tools_html}<a href='{CONFIG_FILENAME}'>Abrir sugestão de config.toml</a></section>
+<section><h2>Skills para manter, remover ou revisar</h2><ul>{skills_html}</ul>
+<p>Os blocos de desativação por caminho estão no JSON. Reinicie o Codex após editar o config.toml.</p></section>
+<section><h2>Cobertura e limitações</h2>{coverage_html}</section>
 <section><h2>Arquivos detalhados</h2><p><code>report.json</code>, <code>report.md</code>, <code>sessions.csv</code>, <code>prompts.csv</code>, <code>tools.csv</code> e <code>suggested-profiles/</code>.</p></section>
 </main></body></html>"""
     (out_dir / "report.html").write_text(html_document, encoding="utf-8")
 
 
 def make_report(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
-    codex_home = Path(args.codex_home or os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
+    codex_home = Path(args.codex_home or os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().absolute()
     since = None if args.all_time else utcnow() - timedelta(days=args.days)
     mcp_verbose_path = Path(args.mcp_verbose_file).expanduser() if args.mcp_verbose_file else None
     mcp_verbose_servers, mcp_tool_map = load_mcp_inventory(mcp_verbose_path, codex_home)
@@ -1900,11 +2236,7 @@ def make_report(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
     roots = [codex_home / "sessions"]
     if args.include_archived:
         roots.extend([codex_home / "archived_sessions", codex_home / "sessions_archive"])
-    paths: list[Path] = []
-    for root in roots:
-        if root.exists():
-            paths.extend(root.rglob("*.jsonl"))
-    paths = sorted(set(paths))
+    paths = discover_rollouts(roots)
     if since:
         filtered: list[Path] = []
         for path in paths:
@@ -1917,6 +2249,9 @@ def make_report(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
         paths = filtered
 
     parsed = [parse_rollout(path, mcp_tool_map) for path in paths]
+    skipped_files = [{"path": session.path, "warnings": session.warnings}
+                     for session in parsed if not session.records]
+    parsed = [session for session in parsed if session.records]
     if since:
         parsed = [session for session in parsed if session.last_ts is None or session.last_ts >= since]
     sessions, duplicate_files = deduplicate_sessions(parsed)
@@ -1961,8 +2296,10 @@ def make_report(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
     mcp_servers: Counter[str] = Counter()
     mcp_tools: Counter[str] = Counter()
     skills: Counter[str] = Counter()
+    skill_names: Counter[str] = Counter()
+    skill_paths: Counter[Path] = Counter()
     rejected_skill_candidates: Counter[str] = Counter()
-    installed_skill_lookup = {name.lower().replace("_", "-"): name for name in installed_skills}
+    installed_skill_lookup = {skill_name(name): name for name in installed_skills}
     excluded_messages: Counter[str] = Counter()
     for session in sessions:
         for call in session.tool_calls.values():
@@ -1973,7 +2310,10 @@ def make_report(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
             if call.server and call.tool:
                 mcp_tools[f"{call.server}::{call.tool}"] += 1
         for name, use in session.skills.items():
-            canonical_name = name.lower().replace("_", "-")
+            canonical_name = skill_name(name)
+            skill_names[canonical_name] += use.count - use.paths.total()
+            for path, count in use.paths.items():
+                skill_paths[Path(path)] += count
             strong_evidence = bool(use.evidence & {"structured-user-skill", "tool-read-skill-path"})
             if canonical_name in installed_skill_lookup:
                 skills[installed_skill_lookup[canonical_name]] += use.count
@@ -1987,24 +2327,46 @@ def make_report(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
     output_dir.mkdir(parents=True, exist_ok=True)
     suggested_profiles = write_profile_files(output_dir, sessions, inventory)
     recommendations = build_recommendations(
-        sessions, inventory, agents_docs, installed_skills, template_counts, mcp_verbose_servers,
+        sessions, inventory, agents_docs, template_counts, mcp_verbose_servers,
+    )
+    config = read_toml(codex_home / "config.toml")
+    mcp_config = config.get("mcp_servers")
+    tool_advice = build_tool_advice(
+        (call for session in sessions for call in session.tool_calls.values()),
+        mcp_config if isinstance(mcp_config, dict) else {},
+    )
+    partial_skill_history = bool(skipped_files) or any(
+        session.parse_errors or any(warning.startswith(("Falha de leitura", "Inventário incompleto"))
+                                    for warning in session.warnings)
+        for session in sessions
+    )
+    skill_advice = build_skill_advice(
+        installed_skills, skill_names, skill_paths, (session.cwd for session in sessions),
+        codex_home, config, partial=partial_skill_history,
     )
 
     report = {
-        "schema_version": 2,
+        "schema_version": 4,
         "generator": {"name": "codex-insights-local", "version": VERSION},
         "generated_at": utcnow().isoformat(),
         "coverage": {
+            "compatibility_target": CODEX_COMPATIBILITY_TARGET,
             "codex_home": str(codex_home),
             "since": since.isoformat() if since else None,
             "days": None if args.all_time else args.days,
             "include_archived": args.include_archived,
             "exclude_subagents": args.exclude_subagents,
             "rollout_files_found": len(paths),
+            "rollout_files_skipped": skipped_files,
+            "compressed_rollout_files": sum(path.name.endswith(".zst") for path in paths),
+            "parse_errors": sum(session.parse_errors for session in sessions),
+            "inherited_records_skipped": sum(session.inherited_records_skipped for session in sessions),
             "sessions_after_deduplication": len(sessions),
             "mcp_verbose_inventory_loaded": bool(mcp_verbose_servers),
             "limitations": [
-                "last_token_usage é somado por chamada observada e representa tokens processados; total_token_usage é usado apenas como fallback/limite superior quando não há telemetria por chamada.",
+                "token_usage_record.usage é preferido e deduplicado por response_id; logs antigos usam last_token_usage com deduplicação de snapshots cumulativos repetidos. total_token_usage é apenas fallback/limite superior.",
+                "ordinais anteriores a subagent_history_start_ordinal e registros com thread_id de outro proprietário são excluídos. Referências history_base não são expandidas, para não recontar trabalho herdado.",
+                "a telemetria de chamadas executadas em Code Mode conta tentativas observadas; tool_calls_complete indica cobertura, não sucesso.",
                 "cached_input_tokens é subconjunto de input_tokens; reasoning_output_tokens normalmente é subconjunto de output_tokens e não é somado novamente.",
                 "algumas versões/modos interativos do Codex não persistem token_count; sessões sem telemetria são marcadas como unavailable.",
                 "a soma combinada de rollouts não é fatura, saldo de créditos ou equivalência da cota semanal e pode sobrepor trabalho caso a sessão principal agregue subagentes; use as colunas separadas.",
@@ -2029,9 +2391,9 @@ def make_report(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
             "token_covered_all": covered_root + covered_subagents,
             "token_sources_root": dict(usage_sources_root),
             "token_sources_subagents": dict(usage_sources_subagents),
-            "model_usage_events_root": sum(len(session.last_usage_events) for session in root_sessions),
-            "model_usage_events_subagents": sum(len(session.last_usage_events) for session in subagent_sessions),
-            "model_usage_events_all": sum(len(session.last_usage_events) for session in sessions),
+            "model_usage_events_root": sum(session.model_usage_events() for session in root_sessions),
+            "model_usage_events_subagents": sum(session.model_usage_events() for session in subagent_sessions),
+            "model_usage_events_all": sum(session.model_usage_events() for session in sessions),
             "uncached_input_root": max(0, usage_root.input_tokens - usage_root.cached_input_tokens),
             "uncached_input_subagents": max(0, usage_subagents.input_tokens - usage_subagents.cached_input_tokens),
             "uncached_input_all": max(0, usage_all.input_tokens - usage_all.cached_input_tokens),
@@ -2048,6 +2410,8 @@ def make_report(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
             "compactions": sum(session.compactions for session in sessions),
         },
         "breakdowns": {
+            "cli_versions": dict(Counter(session.cli_version or "unknown" for session in sessions)),
+            "history_modes": dict(Counter(session.history_mode for session in sessions)),
             "models": dict(models), "models_root": dict(models_root), "models_subagents": dict(models_subagents),
             "providers": dict(providers), "efforts": dict(efforts), "efforts_root": dict(efforts_root),
             "efforts_subagents": dict(efforts_subagents), "profiles": dict(profiles), "projects": dict(projects), "intents": dict(intents),
@@ -2070,6 +2434,8 @@ def make_report(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
         "config_inventory": inventory,
         "agents_docs": agents_docs,
         "installed_skills": installed_skills,
+        "tool_pareto": tool_advice,
+        "skill_recommendations": skill_advice,
         "mcp_verbose_inventory": mcp_verbose_servers,
         "suggested_profiles": suggested_profiles,
         "recommendations": recommendations,
@@ -2078,6 +2444,8 @@ def make_report(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
     }
 
     write_outputs(report, output_dir, args.top)
+    if getattr(args, "no_latest", False):
+        return report, output_dir
     usage_dir = codex_home / "usage-data"
     usage_dir.mkdir(parents=True, exist_ok=True)
     for filename in ("report.json", "report.md", "report.html", "sessions.csv", "prompts.csv", "tools.csv"):
@@ -2091,27 +2459,15 @@ def make_report(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
 
 
 def launch_profile(args: argparse.Namespace) -> int:
-    codex_home = Path(args.codex_home or os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
-    ledger = codex_home / "usage-data" / "profile-ledger.jsonl"
-    ledger.parent.mkdir(parents=True, exist_ok=True)
-    event = {
-        "timestamp": utcnow().isoformat(),
-        "profile": args.profile,
-        "cwd": str(Path.cwd()),
-        "argv": args.codex_args,
-    }
-    with ledger.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(event, ensure_ascii=False) + "\n")
-    executable = shutil.which("codex")
-    if not executable:
-        print("Erro: executável 'codex' não encontrado no PATH.", file=sys.stderr)
-        return 127
-    argv = [executable]
-    if args.profile not in {"default", "none", "-"}:
-        argv.extend(["--profile", args.profile])
-    argv.extend(args.codex_args)
-    os.execv(executable, argv)
-    return 0
+    from codex_insights_launch import launch_profile as run_profile
+    return run_profile(args)
+
+
+def positive_int(value: str) -> int:
+    number = int(value)
+    if number <= 0:
+        raise argparse.ArgumentTypeError("use um inteiro maior que zero")
+    return number
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2121,21 +2477,23 @@ def build_parser() -> argparse.ArgumentParser:
 
     report = subparsers.add_parser("report", help="Gerar relatório (comando padrão).")
     for target in (parser, report):
-        target.add_argument("--days", type=int, default=30, help="Janela em dias (padrão: 30).")
-        target.add_argument("--all-time", action="store_true", help="Analisar todo o histórico disponível.")
-        target.add_argument("--include-archived", action="store_true", help="Incluir diretórios de sessões arquivadas.")
-        target.add_argument("--exclude-subagents", action="store_true", help="Excluir rollouts identificados como subagentes.")
-        target.add_argument("--include-subagents", action="store_true", help="Compatibilidade: subagentes já são incluídos por padrão.")
-        target.add_argument("--include-full-prompts", action="store_true", help="Incluir texto completo redigido dos prompts; padrão: preview.")
-        target.add_argument("--mcp-verbose-file", help="Arquivo contendo a saída de /mcp verbose para mapear ferramentas antigas.")
-        target.add_argument("--codex-home", help="Sobrescrever CODEX_HOME.")
-        target.add_argument("--output-dir", help="Diretório de saída.")
-        target.add_argument("--top", type=int, default=30, help="Quantidade máxima por ranking.")
+        default = argparse.SUPPRESS if target is report else None
+        target.add_argument("--days", type=positive_int, default=30 if target is parser else default, help="Janela em dias (padrão: 30).")
+        target.add_argument("--all-time", action="store_true", default=False if target is parser else default, help="Analisar todo o histórico disponível.")
+        target.add_argument("--include-archived", action="store_true", default=False if target is parser else default, help="Incluir diretórios de sessões arquivadas.")
+        target.add_argument("--exclude-subagents", action="store_true", default=False if target is parser else default, help="Excluir rollouts identificados como subagentes.")
+        target.add_argument("--include-subagents", action="store_true", default=False if target is parser else default, help="Compatibilidade: subagentes já são incluídos por padrão.")
+        target.add_argument("--include-full-prompts", action="store_true", default=False if target is parser else default, help="Incluir texto completo redigido dos prompts; padrão: preview.")
+        target.add_argument("--mcp-verbose-file", default=default, help="Arquivo contendo a saída de /mcp verbose para mapear ferramentas antigas.")
+        target.add_argument("--codex-home", default=default, help="Sobrescrever CODEX_HOME.")
+        target.add_argument("--output-dir", default=default, help="Diretório de saída.")
+        target.add_argument("--no-latest", action="store_true", default=False if target is parser else default, help="Não gravar cópias em usage-data.")
+        target.add_argument("--top", type=positive_int, default=30 if target is parser else default, help="Quantidade máxima por ranking.")
 
     launch = subparsers.add_parser("launch", help="Abrir Codex por um profile e registrar o nome exato para relatórios futuros.")
     launch.add_argument("profile", help="Nome do profile; use default para iniciar sem --profile.")
     launch.add_argument("codex_args", nargs=argparse.REMAINDER, help="Argumentos adicionais do Codex.")
-    launch.add_argument("--codex-home", help=argparse.SUPPRESS)
+    launch.add_argument("--codex-home", default=argparse.SUPPRESS, help="Sobrescrever CODEX_HOME; informe antes do nome do profile.")
     return parser
 
 
@@ -2146,6 +2504,9 @@ def main(argv: list[str] | None = None) -> int:
         return launch_profile(args)
     report, output_dir = make_report(args)
     summary = report["summary"]
+    skipped = report.get("coverage", {}).get("rollout_files_skipped", [])
+    if skipped:
+        print(f"Aviso: {len(skipped)} arquivo(s) não puderam ser analisados; consulte a cobertura no relatório.", file=sys.stderr)
     print(f"Relatório gerado: {output_dir}")
     print(
         f"principais={summary['root_sessions']} subagentes={summary['subagent_sessions']} "
@@ -2156,6 +2517,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f"HTML: {output_dir / 'report.html'}")
     print(f"Markdown: {output_dir / 'report.md'}")
     print(f"JSON: {output_dir / 'report.json'}")
+    if "tool_pareto" in report:
+        print(f"TOML sugerido: {output_dir / CONFIG_FILENAME}")
     return 0
 
 

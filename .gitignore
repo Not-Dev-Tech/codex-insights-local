@@ -42,6 +42,8 @@ report.json
 sessions.csv
 prompts.csv
 tools.csv
+suggested-config.toml
+latest-suggested-config.toml
 
 # User-specific MCP inventory
 mcp-verbose.txt

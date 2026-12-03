@@ -1,0 +1,7 @@
+include README.pt-BR.md CHANGELOG.md CONTRIBUTING.md SECURITY.md CODE_OF_CONDUCT.md
+include install.ps1 install.sh
+include .gitignore
+recursive-include bin codex-insights codex-profile
+recursive-include skill *.md
+recursive-include tests *.py *.json
+recursive-include examples *.example.txt

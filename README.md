@@ -18,6 +18,29 @@ without uploading your sessions or asking another model to analyze them.
 The canonical repository is
 <https://github.com/Not-Dev-Tech/codex-insights-local>.
 
+## Codex CLI 0.173.0 compatibility
+
+Version 0.4.0 targets Codex CLI **0.173.0** and continues to read legacy rollouts.
+It reads paginated `item_completed` events, root/child thread identity,
+`token_usage_record`, namespaced tools, and recorded Code Mode tool calls.
+Inherited subagent context is excluded using its ordinal boundary and record
+owner. Repeated quota snapshots do not count as additional model responses.
+
+Reports use JSON schema version **4**, include CLI/history-format breakdowns,
+and show malformed, unreadable, or incomplete input coverage. References to
+inherited `history_base` files are reported without replaying their work.
+Mixed legacy/canonical token streams retain canonical measurements and warn
+when the legacy stream indicates potentially incomplete coverage.
+
+For compressed `.jsonl.zst` rollouts, install the optional decoder:
+
+```bash
+python -m pip install ".[compressed]"
+```
+
+Without it, plain JSONL analysis still works and compressed files are listed
+as skipped. Compressed input is streamed and frame endings are checked.
+
 ## What it reports
 
 - observed token processing for root sessions and subagents, reported
@@ -26,6 +49,8 @@ The canonical repository is
 - root and subagent turn counts and observed durations;
 - MCP server/tool usage, generic tool usage, failures, and subagent launches;
 - installed and observed Codex skills;
+- tool usage concentration and a suggested MCP allowlist;
+- skills to keep, review or consider removing, with paths and removal steps;
 - repeated substantive prompts, control messages, inferred intent, and
   excluded automatic context;
 - current Codex configuration inventory with credential-like fields redacted;
@@ -78,6 +103,9 @@ is synthetic. If older rollouts need MCP attribution, generate your own
 - Python 3.11 or newer (`tomllib` is used from the standard library);
 - Codex CLI installed for normal use and for the optional profile launcher;
 - no Python runtime dependencies.
+
+The `compressed` extra adds `zstandard` only when compressed-rollout support
+is needed. Development dependencies are installed with `.[test]`.
 
 ## Installation
 
@@ -141,6 +169,19 @@ codex-profile deep -C /path/to/project
 codex-profile parallel
 ```
 
+The launcher forwards `CODEX_HOME` and `-C`/`--cd`, records only timestamp,
+effective profile and working directory, and never stores prompt arguments in
+its ledger. On Windows it supports native `codex.exe` and the official npm
+installation of `@openai/codex` with `node.exe`, bypassing the batch shim.
+Unsupported custom batch wrappers produce an explicit error.
+
+To override the home directory for a launch, place the wrapper option before
+the profile name:
+
+```bash
+codex-insights launch --codex-home /private/codex daily -C /path/to/project
+```
+
 ### Commands and options
 
 | Command or option | Purpose |
@@ -155,6 +196,7 @@ codex-profile parallel
 | `--mcp-verbose-file PATH` | Read an optional user-provided `/mcp verbose` file |
 | `--codex-home PATH` | Override the Codex home directory |
 | `--output-dir PATH` | Select the report output directory |
+| `--no-latest` | Skip convenience copies in `CODEX_HOME/usage-data` |
 | `--top N` | Limit ranking tables; default is 30 |
 
 Run `codex-insights --help` for the complete CLI help.
@@ -187,6 +229,7 @@ Unless `--output-dir` is supplied, reports are written under:
 ├── sessions.csv
 ├── prompts.csv
 ├── tools.csv
+├── suggested-config.toml
 └── suggested-profiles/
     ├── daily.config.toml
     ├── volume.config.toml
@@ -198,10 +241,39 @@ Convenience copies named `latest-report.*` and `latest-*.csv` are also written
 under the local usage-data directory. These files are ignored by this
 repository because they may contain sensitive data.
 
+## Tool selection and skill cleanup
+
+The 20/80 section ranks identified tools by recorded calls in the sessions
+included in the report. It rounds the top fifth up, shows its actual share
+of calls and confirmed successes, and shows the smallest group reaching 80%
+of calls. Tool success and frequency are distinct from task outcomes.
+
+`suggested-config.toml` applies this selection to tools with exact names that
+match the global MCP configuration. It keeps at least the top fifth and
+extends the list only as needed to reach 80% of eligible calls. It excludes
+explicit failures, keeps calls whose result is unknown, and respects existing
+allow/deny lists. Built-in tools, plugin and remote registrations, and
+unresolved names stay outside the TOML selection. Review the fragment and
+merge its keys into the existing tables, preserving transport, authentication
+and approval settings. See the
+[Codex configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference).
+
+Skill advice lists each discovered installation and its `SKILL.md` location.
+It recommends keeping skills with recorded evidence, reviewing ambiguous or
+managed installs, and considering removal for user/repo skills with no usage
+in a covered scope. To trial a removal, use the report's `[[skills.config]]`
+entry for the exact path and restart Codex. If a custom skill is no longer
+needed, move its directory outside the skill roots. For a plugin's individual
+skill, use the path-based setting. To uninstall the entire plugin, use
+`codex plugin remove PLUGIN@MARKETPLACE` with its actual ID. See
+[where Codex finds local skills](https://learn.chatgpt.com/docs/build-skills#where-codex-loads-local-skills).
+
 ## Interpreting token data
 
-The preferred source is `last_token_usage`, summed for each observed model
-usage event. When that field is unavailable, the largest
+The preferred source is `token_usage_record.usage`, deduplicated by
+`response_id` and attributed to its owning thread. Legacy logs fall back to
+`last_token_usage`, excluding repeated identical cumulative/last snapshots.
+When those fields are unavailable, the largest
 `total_token_usage` value is reported as a cumulative snapshot upper bound,
 not as exact consumption.
 
@@ -217,15 +289,18 @@ or weekly allowances.
 ## Limitations
 
 - Codex CLI versions and execution modes do not all persist the same telemetry.
-- Sessions without `token_count` events are reported as unavailable.
+- Sessions without canonical usage records or usable `token_count` snapshots
+  are reported as unavailable.
 - Historical profile names are exact only when launched through
   `codex-profile`; other matches are inferred from resolved settings.
 - Prompt intent and objective labels are local heuristics, not model judgments.
 - Automatic context and skill execution formats can change between Codex
   versions.
 - Old MCP calls may remain unattributed without a user-provided inventory.
-- The current implementation is intentionally a single Python module. A future
-  release may migrate it to a `src/codex_insights/` package.
+- Nested Code Mode calls depend on recorded `executed_tool_calls` metadata.
+  A complete call inventory does not imply that the calls succeeded.
+- Suggested profiles explicitly disable `multi_agent_v2`; the parallel
+  profile uses V1 so its configured thread and depth limits remain meaningful.
 
 ## Development
 
