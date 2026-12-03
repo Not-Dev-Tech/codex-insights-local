@@ -11,6 +11,8 @@ permissions:
 
 jobs:
   test:
+    # Preserve the required Linux check names while adding Windows coverage.
+    name: ${{ matrix.os == 'ubuntu-latest' && format('test ({0})', matrix.python-version) || format('test-windows ({0})', matrix.python-version) }}
     runs-on: ${{ matrix.os }}
 
     strategy:
