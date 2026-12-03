@@ -19,6 +19,31 @@ skills sem enviar sessões para a rede nem pedir que outro modelo as analise.
 O repositório canônico é
 <https://github.com/Not-Dev-Tech/codex-insights-local>.
 
+## Compatibilidade com o Codex CLI 0.173.0
+
+A versão 0.4.0 tem como alvo o Codex CLI **0.173.0** e mantém a leitura de
+rollouts antigos. Ela interpreta eventos `item_completed` do histórico paginado, identidade da sessão
+principal e de cada thread, `token_usage_record`, namespaces e chamadas de
+ferramenta registradas em Code Mode. O contexto herdado por subagentes é
+excluído pelo limite de ordinal e pelo proprietário do registro. Snapshots
+repetidos de cota não contam como novas respostas do modelo.
+
+O JSON do relatório usa schema **4**, inclui distribuições por versão do CLI
+e formato do histórico e explicita arquivos inválidos, ilegíveis ou cobertura
+incompleta. Referências `history_base` são registradas sem recontar o trabalho
+herdado. Em telemetria mista, a medição canônica é preservada e há um aviso
+quando os snapshots antigos sugerem cobertura parcial.
+
+Para ler rollouts comprimidos `.jsonl.zst`, instale o decodificador opcional:
+
+```bash
+python -m pip install ".[compressed]"
+```
+
+Sem esse extra, os JSONL comuns continuam funcionando e os arquivos comprimidos
+aparecem como não analisados. A leitura usa streaming e verifica se os frames
+comprimidos estão completos.
+
 ## O que ele analisa
 
 - tokens processados observados, separando sessões principais e subagentes;
@@ -26,6 +51,8 @@ O repositório canônico é
 - turnos, duração observada, ferramentas, falhas e criação de subagentes;
 - servidores e ferramentas MCP;
 - skills instaladas e observadas;
+- concentração de uso de ferramentas e lista de MCPs sugerida para o TOML;
+- skills para manter, revisar ou considerar remover, com caminhos e instruções;
 - prompts substantivos repetidos, mensagens de controle, finalidade inferida e
   contexto automático excluído;
 - inventário de configuração do Codex com campos semelhantes a credenciais
@@ -79,6 +106,9 @@ própria saída de `/mcp verbose` e mantenha-a local.
 - Python 3.11 ou superior (`tomllib` faz parte da biblioteca padrão);
 - Codex CLI instalado para uso normal e para o launcher opcional de profiles;
 - nenhuma dependência Python em runtime.
+
+O extra `compressed` acrescenta `zstandard` apenas para leitura de rollouts
+comprimidos. As dependências de desenvolvimento são instaladas com `.[test]`.
 
 ## Instalação
 
@@ -142,6 +172,19 @@ codex-profile deep -C /caminho/do/projeto
 codex-profile parallel
 ```
 
+O launcher encaminha `CODEX_HOME` e `-C`/`--cd`, registra somente horário,
+profile efetivo e diretório e não grava os argumentos dos prompts no ledger.
+No Windows, suporta `codex.exe` nativo e a instalação npm oficial de
+`@openai/codex` com `node.exe`, executando sem passar pelo shim batch.
+Wrappers batch personalizados sem esse formato retornam um erro explícito.
+
+Para escolher outro home durante o lançamento, informe a opção do wrapper
+antes do nome do profile:
+
+```bash
+codex-insights launch --codex-home /caminho/privado/codex daily -C /caminho/do/projeto
+```
+
 ### Comandos e opções
 
 | Comando ou opção | Finalidade |
@@ -156,6 +199,7 @@ codex-profile parallel
 | `--mcp-verbose-file PATH` | Lê um `/mcp verbose` opcional fornecido pelo usuário |
 | `--codex-home PATH` | Sobrescreve o diretório home do Codex |
 | `--output-dir PATH` | Escolhe o diretório de saída |
+| `--no-latest` | Pula as cópias de conveniência em `CODEX_HOME/usage-data` |
 | `--top N` | Limita rankings; padrão: 30 |
 
 Execute `codex-insights --help` para ver a ajuda completa.
@@ -188,6 +232,7 @@ Sem `--output-dir`, os relatórios são gravados em:
 ├── sessions.csv
 ├── prompts.csv
 ├── tools.csv
+├── suggested-config.toml
 └── suggested-profiles/
     ├── daily.config.toml
     ├── volume.config.toml
@@ -199,10 +244,40 @@ Cópias de conveniência `latest-report.*` e `latest-*.csv` também são gravada
 no diretório local `usage-data`. Elas são ignoradas pelo repositório porque
 podem conter dados sensíveis.
 
+## Seleção de ferramentas e revisão de skills
+
+A seção 20/80 ordena as ferramentas identificadas pelo número de chamadas
+nas sessões incluídas. Ela arredonda o top 20% para cima, mostra a participação
+real nas chamadas e nos sucessos confirmados e indica o menor grupo que chega
+a 80% das chamadas. Frequência e sucesso da chamada são medidas distintas do
+resultado da tarefa.
+
+O `suggested-config.toml` aplica a seleção a ferramentas com nomes exatos
+que correspondem ao MCP global. Ele preserva pelo menos o top 20% e amplia a
+lista apenas quando necessário para atingir 80% das chamadas elegíveis.
+Falhas explícitas ficam fora da seleção, chamadas sem resultado registrado
+entram e as listas de permissão e bloqueio existentes são respeitadas.
+Ferramentas nativas, de plugins, de ambientes remotos e com nomes não
+confirmados ficam fora do TOML. Revise o fragmento e mescle as chaves nas
+tabelas existentes, preservando transporte, autenticação e aprovações.
+[Referência da configuração do Codex](https://learn.chatgpt.com/docs/config-file/config-reference).
+
+O relatório lista cada instalação de skill e seu `SKILL.md`. Ele recomenda
+manter as que têm uso observado, revisar instalações ambíguas ou gerenciadas
+e considerar remover skills pessoais ou do repositório sem uso na amostra
+do seu escopo. Para testar a remoção, use o bloco `[[skills.config]]` do caminho
+exato e reinicie o Codex. Se uma skill própria continuar dispensável, mova a
+pasta para fora da raiz de skills. Para desativar uma skill de plugin, use o
+seletor por caminho. Para remover o pacote inteiro, execute
+`codex plugin remove PLUGIN@MARKETPLACE` com seu ID real.
+[Locais de descoberta de skills](https://learn.chatgpt.com/docs/build-skills#where-codex-loads-local-skills).
+
 ## Interpretação dos tokens
 
-A fonte preferencial é `last_token_usage`, somada por evento observado de uso
-do modelo. Quando ela não existe, o maior `total_token_usage` é apresentado
+A fonte preferencial é `token_usage_record.usage`, deduplicada por `response_id`
+e atribuída à thread proprietária. Logs antigos usam `last_token_usage`,
+excluindo snapshots cumulativos/últimos idênticos repetidos. Quando essas
+fontes não existem, o maior `total_token_usage` é apresentado
 como limite superior de um snapshot cumulativo, não como consumo exato.
 
 `cached_input_tokens` é subconjunto dos tokens de entrada.
@@ -217,14 +292,18 @@ limites ou cotas semanais.
 ## Limitações
 
 - Versões e modos do Codex CLI não persistem a mesma telemetria.
-- Sessões sem eventos `token_count` são marcadas como indisponíveis.
+- Sessões sem registros canônicos de uso ou snapshots `token_count` utilizáveis
+  são marcadas como indisponíveis.
 - O nome histórico do profile só é exato quando iniciado por `codex-profile`;
   outros casos são inferidos pelas configurações resolvidas.
 - Finalidade e objetivo dos prompts são heurísticas locais.
 - Formatos de contexto automático e execução de skills podem mudar.
 - MCPs antigos podem ficar sem atribuição sem um inventário do próprio usuário.
-- A implementação atual permanece em um único módulo Python; uma versão futura
-  poderá migrar para `src/codex_insights/`.
+- Chamadas internas de Code Mode dependem da telemetria `executed_tool_calls`.
+  Inventário completo de chamadas não significa que elas tiveram sucesso.
+- Os profiles sugeridos desativam `multi_agent_v2` explicitamente; o profile
+  paralelo usa V1 para que os limites configurados de threads e profundidade
+  tenham efeito.
 
 ## Desenvolvimento e contribuição
 

@@ -57,7 +57,7 @@ class RepositoryHygieneTests(unittest.TestCase):
         project = metadata["project"]
 
         self.assertEqual(project["name"], "codex-insights-local")
-        self.assertEqual(project["version"], "0.2.3")
+        self.assertEqual(project["version"], "0.4.0")
         self.assertEqual(project["requires-python"], ">=3.11")
         self.assertEqual(project["license"], "MIT")
         self.assertEqual(project.get("dependencies", []), [])

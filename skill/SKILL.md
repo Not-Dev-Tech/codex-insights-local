@@ -23,6 +23,7 @@ Adicione quando solicitado:
 - `--exclude-subagents`
 - `--include-full-prompts`
 - `--mcp-verbose-file <arquivo>`
+- `--no-latest`
 
 3. Leia primeiro `report.md`. Consulte `report.json` somente para detalhes estruturados. Não reabra os JSONL brutos.
 4. Diferencie explicitamente:
@@ -37,7 +38,14 @@ Adicione quando solicitado:
    - prompts substantivos repetidos;
    - contexto automático excluído;
    - profiles sugeridos em `suggested-profiles/`;
-   - cobertura e limitações.
+   - participação do top 20% e tamanho do grupo que chega a 80%;
+   - arquivo `suggested-config.toml` para mesclar no config global;
+   - skills para manter, revisar ou considerar remover, com caminho exato e ação;
+   - cobertura e limitações;
+   - arquivos comprimidos não analisados e avisos de telemetria mista;
+   - `token_usage_record.usage` como fonte preferida na versão 0.173.0, mantendo
+     snapshots legados apenas como fallback e nunca somando as duas fontes;
+   - chamadas internas de Code Mode somente quando houver telemetria registrada.
 6. Não altere configs, profiles, MCPs ou skills sem pedido separado e explícito.
 7. Não exponha credenciais, tokens, cookies ou texto integral de prompts sem solicitação explícita.
 
