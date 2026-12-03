@@ -75,7 +75,7 @@ class LauncherTests(unittest.TestCase):
         )
         event = self.events()[0]
         self.assertEqual(event["profile"], "strict")
-        self.assertEqual(event["cwd"], str(project))
+        self.assertEqual(event["cwd"], str(project.resolve()))
         self.assertNotIn("secret-value", json.dumps(event))
 
     def test_equals_cd_and_profile_with_default_wrapper(self) -> None:
@@ -91,7 +91,7 @@ class LauncherTests(unittest.TestCase):
             popen.call_args.args[0], ["codex", f"--cd={project}", "--profile=personal"]
         )
         self.assertEqual(self.events()[0]["profile"], "personal")
-        self.assertEqual(self.events()[0]["cwd"], str(project))
+        self.assertEqual(self.events()[0]["cwd"], str(project.resolve()))
 
     def test_spawn_failure_does_not_write_ledger(self) -> None:
         with mock.patch.object(launcher.shutil, "which", return_value="codex"), mock.patch.object(

@@ -311,6 +311,13 @@ def _effective_skill_setting(name: str, path: Path, config: Mapping[str, Any]) -
     return None
 
 
+def _resolved_path(path: Path) -> Path:
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError):
+        return path
+
+
 def _skill_decision(*, used: int, named: int, sample: int, scope: str, enabled: bool | None,
                     partial: bool, path: Path) -> tuple[str, str, str]:
     if used:
@@ -341,6 +348,9 @@ def build_skill_advice(
     session_cwds: Iterable[str | None], codex_home: Path, config: Mapping[str, Any], *, partial: bool,
 ) -> list[dict[str, Any]]:
     locations: Counter[str] = Counter()
+    resolved_path_uses: Counter[Path] = Counter()
+    for used_path, count in path_uses.items():
+        resolved_path_uses[_resolved_path(used_path)] += count
     for name, paths in inventory.items():
         locations[skill_name(name)] += len(paths)
     cwds = [Path(cwd) if cwd else None for cwd in session_cwds]
@@ -351,7 +361,7 @@ def build_skill_advice(
             path = Path(value)
             scope, project = _skill_origin(path, codex_home)
             sample = sum(1 for cwd in cwds if project is None or cwd is not None and cwd.is_relative_to(project))
-            direct = path_uses.get(path, 0)
+            direct = resolved_path_uses.get(_resolved_path(path), 0)
             named_is_unique = locations[skill_name(name)] == 1
             enabled = _effective_skill_setting(name, path, config)
             decision, reason, action = _skill_decision(

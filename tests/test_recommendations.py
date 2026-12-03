@@ -204,6 +204,12 @@ class SkillAdviceTests(unittest.TestCase):
             exact = build_skill_advice(inventory, {}, {first: 1}, [str(home)], home, {}, partial=False)
             self.assertEqual({entry["path"]: entry["decision"] for entry in exact},
                              {str(first): "keep", str(second): "remove_candidate"})
+            alias = first.parent / ".." / first.parent.name / first.name
+            resolved = build_skill_advice(
+                {"first": [str(first)]}, {}, {alias: 1}, [str(home)], home, {}, partial=False
+            )
+            self.assertEqual(resolved[0]["decision"], "keep")
+            self.assertEqual(resolved[0]["path_evidence"], 1)
             for sample, partial in (([], False), ([str(home)], True)):
                 with self.subTest(sample=sample):
                     advice = build_skill_advice(inventory, {}, {}, sample, home, {}, partial=partial)
